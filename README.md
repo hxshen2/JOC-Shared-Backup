@@ -1,50 +1,41 @@
 # Shared backup resource allocation in cloud services
 
-This repository contains replication code and the [Repository Supplement](Supplement.pdf) for *A Data-Driven Robust Method for Shared Backup Resource Allocation in Cloud Services*.
+This repository provides the [Supplement](Supplement.pdf) and source code for *A Data-Driven Robust Method for Shared Backup Resource Allocation in Cloud Services* by Jin Li, Zhe Bai, and Huaxiao Shen.
 
-**The study data and reference outputs are absent.** You can inspect the algorithms, compute calibration parameters and run individual simulation routines with your own inputs. The repository alone cannot reproduce or verify the full set of numerical results.
+The study examines how a cloud provider can choose backup facilities before service configurations are known, then allocate capacity and make spot purchases once the configurations are observed. The models use simulated downtime to determine the minimum backup requirements for each configuration.
 
-## How the code fits together
+## Citation
 
-The model chooses backup facilities before the service configurations are known. Once a portfolio of configurations is realized, the provider allocates capacity from those facilities and buys any remaining capacity on the spot market.
+If you use the code, methods or results in your research, please cite our working paper.
 
-| Step | Source | Role |
-| --- | --- | --- |
-| Simulate downtime | [Physical models](src/physical/) and [simulation driver](src/simulation.py) | The Java code models shared and dedicated backups in discrete time. The Python simulators generate continuous-time Markov chain paths and record downtime on a grid. |
-| Determine backup requirements | [Catalog](src/catalog.py) | The distributionally robust rule checks each candidate backup level and every higher level. The other policies use empirical conditional value at risk, sample average approximation or mean downtime. |
-| Minimize cost at a fixed risk | [Cost model](src/planning_model/model_original.py) and [network model](src/planning_model/solver_core.py) | The solver alternates between choosing facilities and finding a portfolio with the highest recourse cost. |
-| Minimize risk under a budget | [Budget model](src/planning_model/model_extension.py) | The solver searches a finite set of risk thresholds while holding the calibrated radii fixed. |
-| Evaluate the plans | [Planning driver](src/planning.py), [portfolio evaluation](src/evaluation.py) and [reporting](src/paper.py) | These modules coordinate the solves, compare plans on common portfolios and summarize the results. |
+> Li, Jin, Zhe Bai, and Huaxiao Shen. “A Data-Driven Robust Method for Shared Backup Resource Allocation in Cloud Services.” Working paper, submitted to *INFORMS Journal on Computing*.
 
-## A calculation without study data
+## What you can run here
 
-With Python 3.12 in a virtual environment, run these commands from the repository root.
+This public repository contains the code and Supplement only. The study data, reference outputs and computational manifest are not included. You can inspect the models, run individual simulation routines with your own inputs and reproduce the calibration example below.
 
-```console
+From the repository root, use Python 3.12 in a virtual environment.
+
+~~~console
 python -m pip install numpy pandas scipy
-python -c "import src.catalog as catalog; print(catalog.parameters(3000, 0.05))"
-```
+python -c "from src.catalog import parameters; print(parameters(3000, 0.05))"
+~~~
 
-For a training sample of 3,000 observations and a target violation probability of 5%, the function returns the tail size, the binomial cutoff and the coefficient on the ordered distance. It uses a 5% service error allowance divided equally among five configurations. This calculation needs neither a simulator nor a solver. Selecting a backup level also requires downtime observations.
+The expected result is `(150, 122, 27)`. With 3,000 training observations and a 5% risk target, the three numbers give the tail size, binomial cutoff and coefficient on the ordered distance. The service-level error allowance of 5% is divided equally among five configurations. Selecting a backup count also requires downtime observations.
 
-## Software for the other modules
+## Guide to the code
 
-The original replication environment used 64-bit Python 3.12.13 on Windows. [requirements.txt](requirements.txt) lists the Python package versions, including NumPy, pandas, SciPy, Matplotlib, Numba and llvmlite. The Python simulation kernels use Numba. The Java comparison requires a JDK with `java` and `javac` on the command path. The original environment used JDK 17.
+| Task | Source |
+|---|---|
+| Simulate shared and dedicated backups and compare discrete and continuous-time models | [Simulation driver](src/simulation.py), [physical models and Java programs](src/physical/), [homogeneous downtime check](src/physical/analytic.py) |
+| Convert observations into backup requirements | [Calibration and descending screening](src/catalog.py) |
+| Choose facilities and allocate backup resources | [Fixed-risk model](src/planning_model/model_original.py), [budget model](src/planning_model/model_extension.py), [network optimization](src/planning_model/solver_core.py) |
+| Evaluate the plans | [Planning](src/planning.py), [common portfolios](src/evaluation.py), [configuration budgets](src/gamma_report.py) |
+| Construct the tables and figures | [Main comparisons](src/paper.py), [facility choices and risk floors](src/site_choices.py), [physical sensitivities and stopping rules](src/physical/figures.py) |
+| Check the results | [Planning checks](src/planning_check.py), [portfolio checks](src/verification.py), [reported values](src/paper_checks.py), [computation times](src/author_timing.py) |
 
-Planning and portfolio evaluation require a separately licensed IBM ILOG CPLEX Optimization Studio runtime and its Python API. The study used Studio 22.2 and `cplex` 22.2.0.0. On Windows, set `CPLEX_STUDIO_DIR` to the Studio installation directory if the [loader](src/planning_model/backend.py) cannot locate it. On other systems, configure the matching Python API and native libraries through the local IBM installation.
+## Requirements for the complete study
 
-## Inputs required for the study
+The [replication driver](reproduce.py) documents the four workflows. Run `python reproduce.py --help` to see the options. All four modes, including `archive`, require the complete code and data package. They check `checksums.sha256` before computation. The required inputs include the downtime catalog, network instances, simulation protocols, evaluation portfolios and comparison records under `data/` and `reference/`.
 
-Some source comments refer to files supplied with the original experiment environment. The following paths describe what the programs expect relative to the repository root. None of these directories is included here.
-
-| Path | Required contents |
-| --- | --- |
-| `data/catalog/` | Physical settings, training histograms and metadata, holdout counts and risk thresholds |
-| `data/instances/` | Facility and service parameters, distances, costs, configuration sets and the experiment schedule |
-| `data/simulation/` | Simulation protocols, ordered samples, sampling summaries and policy mappings |
-| `data/evaluation/` | The common portfolios used to evaluate each plan |
-| `reference/` | Comparison records for the verification routines |
-
-The [replication driver](reproduce.py) documents the original sequence of commands. Run `python reproduce.py --help` to see its options. Each execution mode first reads the original file manifest, `checksums.sha256`, which is also absent. Consequently, `smoke`, `full` and `verify` all stop before computation in this checkout.
-
-For work with other inputs, see [the instance and risk table readers](src/planning_model/data.py) for the expected fields and [the homogeneous simulator](src/physical/homogeneous_simulator.py) for the arguments needed to generate paths directly.
+The [archive dependencies](requirements-archive.txt) support the replay of stored results. The [full requirements](requirements.txt) also include the CPLEX Python API. The study used 64-bit Python 3.12.13 on Windows, IBM ILOG CPLEX Optimization Studio 22.2 with a full license, and JDK 17. Planning and portfolio evaluation require the licensed CPLEX runtime. The Java comparison requires both `java` and `javac` on PATH.
