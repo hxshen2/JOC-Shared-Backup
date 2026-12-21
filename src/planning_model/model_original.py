@@ -360,7 +360,7 @@ def solve_cost_ccg(
     # Network integrality requires integer recovery to equal the certified continuous-recourse upper bound.
     if abs(objective - upper_bound) > settings.ORIGINAL_GAP_TOLERANCE:
         raise RuntimeError("Original integer recovery does not equal the certified upper bound.")
-    # Return one plain result contract shared by run.py serialization and downstream Extension initialization.
+    # The budget model uses this fixed-risk solution to set the baseline cost.
     return {
         "summary": {
             "model": method,

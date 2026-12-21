@@ -1,4 +1,4 @@
-"""Read external frozen instances and run-local finite risk tables.
+"""Read the supplied network instances and finite risk tables.
 
 Instance arrays are aligned to explicit zero-based IDs. Complete arc costs
 include provisioning and distance-weighted delay; the eligible-arc rule is
@@ -16,7 +16,7 @@ import pandas as pd
 
 
 def load_instance(case_directory: Path) -> dict[str, object]:
-    """Load one frozen R1 instance from its human-readable CSV files.
+    """Load a network instance from its CSV files.
 
     The loader validates the file inventory and scalar parameters, aligns all
     facility and service arrays by explicit zero-based IDs, and reconstructs
@@ -127,7 +127,7 @@ def load_instance(case_directory: Path) -> dict[str, object]:
             raise ValueError(f"{name} must contain consecutive identifiers.")
 
     # --- Distance Matrix and Complete Arc Costs ---
-    # Distance rows are aligned by facility_id and columns retain the location order written by prepare.py.
+    # Align rows by facility_id and retain the location order in Distance.csv.
     distance_frame = pd.read_csv(case_directory.parent / "Distance.csv", encoding="utf-8").sort_values("facility_id")
     distance = distance_frame.drop(columns="facility_id").to_numpy(dtype=float)
     if distance.shape != (facility_count, facility_count):
@@ -196,12 +196,12 @@ def load_instance(case_directory: Path) -> dict[str, object]:
             raise ValueError(f"Service {service} configuration ranks are not consecutive.")
         if len(set(configurations)) != len(configurations):
             raise ValueError(f"Service {service} contains duplicate configurations.")
-        # Binary flags must match the R1 convention rather than merely containing two arbitrary heavy rows.
+        # The two highest ranks for each service identify its heavy configurations.
         heavy_flags = service_rows["is_heavy"].astype(int).tolist()
         if any(value not in {0, 1} for value in heavy_flags):
             raise ValueError(f"Service {service} has a nonbinary heavy flag.")
         if heavy_flags != [0] * max(0, len(heavy_flags) - 2) + [1] * min(2, len(heavy_flags)):
-            raise ValueError(f"Service {service} heavy configurations are not the final two R1 ranks.")
+            raise ValueError(f"Service {service} heavy configurations are not the two highest ranks.")
         # Store tuple/frozenset domains to prevent accidental mutation during repeated solver calls.
         configuration_sets[service] = configurations
         heavy_configurations[service] = frozenset(
