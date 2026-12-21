@@ -1,0 +1,6 @@
+"""Numerical protocol shared by the paper's models."""
+
+SOLVER_THREADS = 4
+ORIGINAL_GAP_TOLERANCE = 1e-6
+MONETARY_RELATIVE_TOLERANCE = 1e-8
+MAX_OUTER_ITERATIONS = 100
