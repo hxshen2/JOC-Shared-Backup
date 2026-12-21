@@ -8,8 +8,11 @@ import time
 
 import numpy as np
 import pandas as pd
+from numba import get_num_threads
 from scipy.stats import beta
 
+from .physical.analytic import FILENAME as ANALYTIC_FILE
+from .physical.analytic import HORIZON, STEP, analytic_row, verify_homogeneous
 from .physical.homogeneous_simulator import coupled_paths, configure_threads
 from .physical.typed_simulator import typed_paths
 
@@ -30,7 +33,7 @@ def generate(spec, n, offset):
     the capacities subsequently selected by the policies would change the draws.
     """
     levels = np.asarray(spec["levels"], dtype=np.int32)
-    args = (1000.0, 0.1, n, np.uint64(spec["seed"]), offset)
+    args = (HORIZON, STEP, n, np.uint64(spec["seed"]), offset)
     if spec["kind"] == "homogeneous":
         return coupled_paths(
             spec["primary"], levels, spec["failure_rate"], spec["repair_rate"], *args
@@ -136,7 +139,7 @@ def intervals(frame, family):
 
 
 def physical(output, protocol):
-    """Simulate the joint capacity settings and compute binomial intervals."""
+    """Simulate the joint settings, binomial intervals and R3.3 downtime means."""
     # Rebuilding fixed-design summaries resets the previous planning association.
     (output / "design_attachment.json").unlink(missing_ok=True)
     groups = {}
@@ -144,6 +147,7 @@ def physical(output, protocol):
         if entry["study"] != "training":
             groups.setdefault(entry["job"], []).append(entry)
     records = {key: [] for key in ("shifts", "holdout", "heterogeneous")}
+    homogeneous = []
     for index, (job, entries) in enumerate(groups.items(), 1):
         spec = protocol["jobs"][job]
         ticks = generate(spec, spec["paths"], 0)[0]
@@ -151,14 +155,23 @@ def physical(output, protocol):
         for entry in entries:
             study = entry["study"]
             for level in entry["levels"]:
+                column = spec["levels"].index(level)
                 r = dict(
                     backup_level=level,
                     paths=len(ticks),
-                    unsafe=int(counts[spec["levels"].index(level)]),
+                    unsafe=int(counts[column]),
                 )
                 if study == "heterogeneous":
                     scenario, h = entry["scenario"].split("_h")
                     r.update(K=len(spec["primaries"]), scenario=scenario, h=float(h))
+                    if scenario == "baseline" and float(h) == 0:
+                        # Use each path's grid downtime from the same stream as the R2.11 risk estimate.
+                        downtime = STEP * ticks[:, column]
+                        homogeneous.append(
+                            analytic_row(
+                                r["K"], level, len(ticks), downtime.mean(), downtime.std(ddof=1)
+                            )
+                        )
                 else:
                     r["primary"] = spec["primary"]
                     if study == "shifts":
@@ -173,6 +186,9 @@ def physical(output, protocol):
             raise ValueError(f"Duplicate physical setting in {study}")
         family = 1 if study == "heterogeneous" else len(frame)
         intervals(frame, family).to_csv(output / f"{study}.csv", index=False)
+    pd.DataFrame(homogeneous).sort_values(["K", "backup_level"]).to_csv(
+        output / ANALYTIC_FILE, index=False
+    )
     physical_summaries(output)
 
 
@@ -220,9 +236,26 @@ def physical_summaries(output, fixed=None, direct=None, typed=None):
 
 
 def verify(output):
+    """Verify all simulation outputs, including the six R3.3 mean comparisons.
+
+    Args:
+        output: Directory containing the simulation products.
+
+    Returns:
+        dict: Combined checks also saved in verification.json.
+
+    Raises:
+        ValueError: A simulation check fails.
+    """
     from .physical.checks import verify_simulation
 
-    return verify_simulation(output, REFERENCE)
+    homogeneous = verify_homogeneous(output)
+    report = verify_simulation(output, REFERENCE)
+    report["checks"]["homogeneous_analytic"] = homogeneous
+    (output / "verification.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    return report
 
 
 def attach(output):
@@ -305,16 +338,30 @@ def attach(output):
     )
 
 
-def run(stage, output, threads=4):
-    """Execute a stage in the supplied simulation output directory."""
+def run(stage, output, threads=None):
+    """Execute a simulation stage and write its products.
+
+    Args:
+        stage: Simulation stage name or "all" for the full simulation workflow.
+        output: Directory for the simulation products.
+        threads: Requested Numba workers for path generation. By default use
+            up to four workers within the active Numba limit.
+
+    Returns:
+        dict or None: Verification report for "all" or "verify", otherwise None.
+
+    Raises:
+        ValueError: A requested worker count is invalid or a check fails.
+    """
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     if stage == "verify":
         return verify(output)
     if stage == "attach":
         return attach(output)
-    configure_threads(threads)
     if stage in ("training", "physical", "java", "all"):
+        # Only path generation uses parallel kernels. Archive sampling leaves the worker pool untouched.
+        configure_threads(min(4, get_num_threads()) if threads is None else threads)
         warmup()
         protocol = load_manifest("simulation_protocol.json.gz")
         if stage in ("training", "all"):
@@ -340,6 +387,6 @@ if __name__ == "__main__":
         choices=["training", "physical", "sampling", "java", "attach", "all", "verify"],
     )
     parser.add_argument("--output", type=Path, default=ROOT / "outputs/simulation")
-    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--threads", type=int, help="Numba path workers (default up to four).")
     args = parser.parse_args()
     run(args.stage, args.output, args.threads)

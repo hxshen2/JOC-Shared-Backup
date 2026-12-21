@@ -20,7 +20,7 @@ def benchmark(archive_path, output):
 
     Args:
         archive_path: Optional original 4,788 by 200,000 int32 NumPy archive. When
-            omitted, measure decoding and processing the publicly shipped histograms.
+            omitted, measure decoding and processing the supplied histograms.
         output: CSV path recording measured wall time and input representation.
 
     Returns:

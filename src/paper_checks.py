@@ -1,4 +1,4 @@
-"""Check freshly computed results against the numerical displays in the three final drafts."""
+"""Check freshly computed results against the values in the manuscript, appendix, and supplement."""
 
 import argparse
 from functools import lru_cache
@@ -223,8 +223,14 @@ def physical_metrics(output):
     median = pd.read_csv(folder / "stopping_summary.csv")
     median025 = median[median.threshold.eq(0.025)].set_index("scale")
     median050 = median[median.threshold.eq(0.05)].set_index("scale")
-    java = pd.read_csv(folder / "java_ctmc.csv")
-    timed = pd.read_csv(folder / "timed_reliability.csv")
+    # Each setting must include zero in both the stored and regenerated comparisons.
+    crossings = []
+    for name in ("java_ctmc.csv", "java_ctmc_fresh.csv"):
+        java = pd.read_csv(folder / name).set_index(["primary", "backup"])
+        crossings.append(
+            (java.difference_approx_95_lower <= 0)
+            & (java.difference_approx_95_upper >= 0)
+        )
     rates = pd.read_csv(folder / "rates.csv")
     # Identify the common rates shared by both one-parameter sweeps.
     failure_mode = rates.mttf.mode().item()
@@ -232,10 +238,8 @@ def physical_metrics(output):
     failure_rows = rates[rates.mttr.eq(repair_mode)].pivot(
         index="scale", columns="mttf", values="mean_downtime"
     )
-    repair_rows = rates[rates.mttf.eq(failure_mode)].pivot(
-        index="scale", columns="mttr", values="mean_downtime"
-    )
-    repair_delta = repair_rows[30] - repair_rows[10]
+    # Two policies using the same backup capacity share one physical estimate.
+    heterogeneous = pd.read_csv(folder / "heterogeneous.csv")
     values = dict(
         sharing_positive=(matched.Sharing < matched["Non-sharing"]).sum(),
         sharing_configurations=matched.reset_index().configuration_name.nunique(),
@@ -244,6 +248,8 @@ def physical_metrics(output):
         physical_estimates=len(shifts),
         simulated_paths=shifts.paths.min(),
         typed_scenarios=len(typed[["scenario", "h"]].drop_duplicates()),
+        typed_size_scenarios=len(heterogeneous[["K", "scenario", "h"]].drop_duplicates()),
+        typed_estimates=len(heterogeneous),
         stopping_tolerances=stopping.threshold.nunique(),
         replays_not_stopping=int(
             (
@@ -262,35 +268,12 @@ def physical_metrics(output):
             & typed.h.eq(0.5),
             "p",
         ].min(),
-        java_intervals_cross_zero=(
-            (java.difference_approx_95_lower <= 0)
-            & (java.difference_approx_95_upper >= 0)
-        ).sum(),
+        java_intervals_cross_zero=(crossings[0] & crossings[1]).sum(),
     )
     independent = pd.read_csv(folder / "holdout.csv")
-    fresh_java = pd.read_csv(folder / "java_ctmc_fresh.csv")
-    broad_subset = shifts[
-        shifts.scenario.isin(
-            (
-                "baseline",
-                "failure_01",
-                "repair_01",
-                "combined_01",
-                "failure_02",
-                "repair_02",
-                "combined_02",
-            )
-        )
-    ]
     values.update(
         changes_failure_mean_declines=(failure_rows[3500] < failure_rows[2500]).sum(),
-        changes_repair_more_than_small=(repair_delta > repair_delta.Small).sum(),
         paths_per_shift=shifts.paths.min(),
-        two_pct_stress_scenarios=broad_subset.scenario.nunique(),
-        typed_common_intervals=(
-            (fresh_java.difference_approx_95_lower <= 0)
-            & (fresh_java.difference_approx_95_upper >= 0)
-        ).sum(),
         independent_physical_family=len(independent),
         independent_paths=independent.paths.min(),
         permutations_per_series=stopping.repeat.nunique() - 1,
@@ -311,8 +294,6 @@ def physical_metrics(output):
                 samples[s + "_reference"].sum() for s in scales
             ),
         )
-    for row in timed[timed.method.eq("OrderEnvelope") & timed.n.eq(3000)].itertuples():
-        values[row.source + "_minimum_sla"] = 100 * (1 - row.p)
     return values
 
 
@@ -362,6 +343,9 @@ def evaluation_metrics(output):
         [pd.read_csv(output / "evaluation/archive" / (case + ".csv")) for case in CASES]
     )
     sweep = frame[frame.family.eq("sweep")]
+    # Mean reuses one design per instance and training block across all targets.
+    design_keys = sweep[["case_id", "batch", "method", "epsilon"]].copy()
+    design_keys.loc[design_keys.method.eq("Mean"), "epsilon"] = 0.05
     nested = frame[frame.family.eq("nested")]
     strict = sweep[sweep.epsilon.eq(0.01) & sweep.method.eq("OrderEnvelope")]
     groups = sweep[sweep.epsilon.eq(0.05)].groupby("method").size()
@@ -380,6 +364,7 @@ def evaluation_metrics(output):
     )
     return dict(
         strict_target_maximum_design_premium=100 * strict.paired_design.max(),
+        distinct_design_records=len(design_keys.drop_duplicates()),
         trained_policies_at_baseline=int(groups.min()),
         baseline_designs=int(groups.min()),
         number_of_nested_cells=len(nested[["method", "n"]].drop_duplicates()),
@@ -430,16 +415,13 @@ def budget_metrics(output):
         ).sum(),
     )
     first = by_beta[by_beta.index.str.endswith("_ins_0")]
-    frontier = pd.read_csv(output / "paper/budget_frontier.csv")
+    frontier = pd.read_csv(output / "paper/budget_frontier.csv").sort_values(
+        ["case_id", "beta"]
+    )
     timing = pd.read_csv(output / "paper/fixed_risk_times.csv").set_index("services")
     values.update(
-        cut_095_min=100 * first[0.95].min(),
-        cut_095_max=100 * first[0.95].max(),
-        extra_105_min=100 * first[1.05].min(),
-        extra_105_max=100 * first[1.05].max(),
         three_baselines_below_five=(first[1.0] < 0.05).sum(),
         three_increases_above_one=(first[1.2] > 0.01).sum(),
-        dense_points=len(frontier),
         maximum_budget_increment=frontier.groupby("case_id").beta.diff().max(),
         dro_15=timing.loc[15, "DRO"],
         thirty_fastest=timing.loc[30].min(),
@@ -449,7 +431,14 @@ def budget_metrics(output):
     for n in (3000, 5000):
         measured = phases[phases.n.eq(n) & phases.method.eq("OrderEnvelope")]
         values[f"generation_{n}"] = measured.generation.mean()
+    # Measure the saving relative to first use with 5,000 direct training paths.
+    direct = pd.read_csv(output / "paper/direct_reliability_time.csv")
+    first_use = direct[direct.method.eq("DRO")].set_index("n").first_use
+    values["first_use_saving_pct"] = 100 * (1 - first_use[3000] / first_use[5000])
     matched = pd.read_csv(output / "paper/source_policy.csv")
+    # Compare policies within each source and sample sources within each policy.
+    attainment = matched.pivot(index="source", columns="method", values="minimum_sla")
+    values["min_policy_gain"] = (attainment["DRO"] - attainment["Mean"]).min()
     values["max_source_shift"] = matched.groupby("method").minimum_sla.agg(
         lambda group: group.max() - group.min()).max()
     values["budget_threads"] = threads.pop() if len(threads) == 1 else -1
@@ -458,7 +447,7 @@ def budget_metrics(output):
 
 
 def check_all(output, allow_pending=False):
-    """Write one check per published cell or numerical statement, including timing changes.
+    """Write one check per registered cell or numerical statement, including timings.
 
     Args:
         output: The directory into which the package regenerated its experiment outputs.

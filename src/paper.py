@@ -7,22 +7,35 @@ from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Rectangle
 import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 LABEL = {"OrderEnvelope":"DRO", "Emp_CVaR":"CVaR", "SAA":"SAA", "Mean":"Mean"}
 SERVICES = {0:6, 1:15, 2:30}
-COLORS = {"DRO":"#205886", "CVaR":"#a65320", "SAA":"#398268", "Mean":"#676767"}
+BLUE = "#245580"
+GOLD = "#c07f18"
+NETWORK_TITLES = {"D3": "(a) D = 3", "D5": "(b) D = 5", "D7": "(c) D = 7",
+                  "colocation": "(d) D = 5, services 4 and 5 co-located"}
 
 
 def read(path):
     return json.loads(path.read_bytes())
 
 
-def save_figure(fig, folder, name):
-    fig.tight_layout()
-    fig.savefig(folder / (name + ".pdf"), bbox_inches="tight")
+def save_figure(fig, folder, name, pad=.04):
+    """Save a tightly cropped PDF with embedded TrueType fonts and close the figure.
+
+    Args:
+        fig: Matplotlib figure to export.
+        folder: Existing output directory as a Path.
+        name: File stem without the PDF extension.
+        pad: Margin in inches, defaulting to 0.04.
+    """
+    with matplotlib.rc_context({"pdf.fonttype": 42}):
+        fig.savefig(folder / (name + ".pdf"), bbox_inches="tight", pad_inches=pad)
     plt.close(fig)
 
 
@@ -48,25 +61,84 @@ def portfolio_results(output, folder):
                            ("failed_share","maximum_failed","domain_maximum_failed"),
                            ("mean_risk","panel_maximum_mean","domain_maximum_mean")]}
     (folder/"full_domain_matches.json").write_text(json.dumps(checks, indent=2))
-    nested = evaluations.loc[evaluations.family.eq("nested")].groupby(["n","method"],as_index=False).agg(
+    nested = nested_results(evaluations)
+    nested.to_csv(folder/"nested_sample_size.csv",index=False)
+    plot_nested(nested, folder)
+
+
+def nested_results(evaluations):
+    """Summarize one nested training sequence across the 30 instances.
+
+    Args:
+        evaluations: DataFrame with family, n, method, case_id, panels,
+            minimum_confidence, realized_cost, paired_realized, robust_cost
+            and maximum_failed. Each nested row covers one design evaluated
+            on 2,000 portfolios. Rates and relative costs are fractions.
+
+    Returns:
+        pd.DataFrame: One row per training size and policy, with these columns.
+
+        - n (source dtype): Number of training observations.
+        - method (str): Policy label used in the figure.
+        - units (int): Number of designs aggregated across instances.
+        - minimum_sla (numeric): Lowest empirical service attainment as a fraction.
+        - mean_realized (float): Mean realized total cost in model cost units.
+        - paired_realized (float): Mean paired cost premium over CVaR as a fraction.
+        - robust_cost (float): Mean robust design cost in model cost units.
+        - max_failed (numeric): Largest fraction of services below target in a portfolio.
+
+    Raises:
+        ValueError: A design is missing or duplicated, a panel count differs,
+            a realized cost is nonfinite or a reliability fraction is invalid.
+    """
+    rows = evaluations.loc[evaluations.family.eq("nested")]
+    # Check case identities so a repeated design cannot replace a missing instance.
+    expected = pd.MultiIndex.from_product([
+        [500, 2000, 3000, 10000, 20000, 50000, 100000],
+        ["Emp_CVaR", "OrderEnvelope", "SAA"],
+        [f"scale_{s}_ins_{i}" for s in SERVICES for i in range(10)]])
+    if (not rows.set_index(["n", "method", "case_id"]).sort_index().index.equals(expected)
+            or not rows.panels.eq(2000).all()):
+        raise ValueError("Each nested sample cell requires all 30 designs and 2,000 portfolios per design.")
+    if (not rows.minimum_confidence.between(0, 1).all()
+            or not rows.maximum_failed.between(0, 1).all()
+            or not np.isfinite(rows.realized_cost).all()):
+        raise ValueError("Invalid nested sample cost or reliability measure.")
+    # Give each instance equal weight for cost and retain both reliability extremes.
+    nested = rows.groupby(["n","method"],as_index=False).agg(
         units=("case_id","size"), minimum_sla=("minimum_confidence","min"),
         mean_realized=("realized_cost","mean"), paired_realized=("paired_realized","mean"),
-        robust_cost=("robust_cost","mean"))
-    if len(nested)!=21 or not nested.units.eq(30).all():
-        raise ValueError("Each nested sample cell requires all 30 designs.")
+        robust_cost=("robust_cost","mean"), max_failed=("maximum_failed","max"))
     nested["method"] = nested.method.map(LABEL)
-    nested.to_csv(folder/"nested_sample_size.csv",index=False)
-    fig, axes = plt.subplots(1,2,figsize=(8,3.1))
-    for method,g in nested.groupby("method"):
-        axes[0].plot(g.n,g.mean_realized/1000,".-",color=COLORS[method],label=method)
-        axes[1].plot(g.n,100*g.minimum_sla,".-",color=COLORS[method],label=method)
-    for ax in axes:
-        ax.set(xscale="log",xlabel="Training observations")
-    axes[0].set_ylabel("Mean realized total cost (thousands)")
-    axes[1].set_ylabel("Minimum service attainment (%)")
-    axes[1].axhline(95,ls="--",lw=.8,c="black")
-    axes[0].legend(frameon=False)
-    save_figure(fig,folder,"nested_sample_size")
+    return nested
+
+
+def plot_nested(nested, folder):
+    """Write Supplement Figure 4 with cost and both reliability measures.
+
+    Args:
+        nested: DataFrame with n, method, mean_realized, minimum_sla and max_failed
+            from nested_results, one row per training size and policy.
+        folder: Existing output directory for nested_sample_size.pdf.
+    """
+    fig, axes = plt.subplots(1, 3, figsize=(12, 3.5))
+    for method, color, marker in [("CVaR", "#727b39", "^"), ("DRO", BLUE, "o"), ("SAA", "#a95872", "D")]:
+        rows = nested[nested.method.eq(method)].sort_values("n")
+        # Convert cost to thousands and both fractions to percentages only for display.
+        series = (rows.mean_realized / 1000, 100 * rows.minimum_sla, 100 * rows.max_failed)
+        for ax, values in zip(axes, series, strict=True):
+            ax.plot(rows.n, values, marker=marker, color=color, label=method)
+    axes[1].axhline(95, ls="--", lw=1, color="#555555")
+    labels = ("Mean realized total cost (thousands)", "Minimum service SLA (%)",
+              "Maximum failed-service fraction (%)")
+    for ax, label in zip(axes, labels, strict=True):
+        ax.set_xscale("log")
+        ax.set_xlabel("Nested training sample size", fontsize=9)
+        ax.set_ylabel(label, fontsize=9)
+        ax.tick_params(labelsize=9)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.legend(fontsize=8)
+    save_figure(fig, folder, "nested_sample_size")
 
 
 def budget_results(output, folder):
@@ -124,17 +196,8 @@ def budget_results(output, folder):
 
     frontier = base[base.initialization.eq("reference") & base.case_id.str.endswith("_ins_0") &
                     base.group.isin(["dense","budget"])].sort_values(["services","beta"])
-    if len(frontier)!=123 or not frontier.groupby("services").size().eq(41).all():
-        raise ValueError("Each dense frontier needs 41 distinct budget points.")
-    fig, axes = plt.subplots(1,3,figsize=(9,3),sharey=True)
-    for ax,(size,g) in zip(axes,frontier.groupby("services"),strict=True):
-        if (np.diff(g.risk)>1e-12).any():
-            raise ValueError(f"Nonmonotone budget frontier at {size} services.")
-        ax.plot(g.beta,100*g.risk,".-",color="#205886",lw=1)
-        ax.set(title=f"{size} services",xlabel="Budget ratio")
-    axes[0].set_ylabel("Optimal risk (%)")
+    plot_frontier(frontier, folder)
     frontier[["case_id","services","beta","risk"]].to_csv(folder/"budget_frontier.csv",index=False)
-    save_figure(fig,folder,"budget_frontier")
 
     timing = []
     for job in schedule["fixed_timing"]:
@@ -148,12 +211,62 @@ def budget_results(output, folder):
     medians.groupby(["services","method"]).seconds.mean().unstack().to_csv(folder/"fixed_risk_times.csv")
 
 
+def plot_frontier(frontier, folder):
+    """Write manuscript Figure 4 with three magnified views below 5% risk.
+
+    Args:
+        frontier: DataFrame with case_id, beta (budget multiplier) and risk
+            (fraction) for instance zero at each scale.
+        folder: Existing output directory for budget_frontier.pdf.
+
+    Raises:
+        ValueError: The budget grid is incomplete, a risk is invalid or risk
+            increases with budget beyond the numerical tolerance.
+    """
+    if len(frontier) != 123 or not frontier.risk.between(0, 1).all():
+        raise ValueError("Expected 123 budget points with valid risks.")
+    fig, axes = plt.subplots(1, 3, figsize=(7.8, 2.15), sharey=True)
+    fig.subplots_adjust(left=.12, right=.885, bottom=.17, top=.84)
+    styles = [("a", "#2369a0", "o"), ("b", "#c45e25", "s"), ("c", "#6b7737", "^")]
+    for scale, ax, (letter, color, marker) in zip(SERVICES, axes, styles, strict=True):
+        # Order by budget before checking monotonicity and connecting sampled points.
+        g = frontier[frontier.case_id.eq(f"scale_{scale}_ins_0")].sort_values("beta")
+        if len(g) != 41 or not np.allclose(g.beta, np.arange(80, 121) / 100, rtol=0, atol=1e-12):
+            raise ValueError("Each dense frontier needs all 41 budget points.")
+        if (np.diff(g.risk) > 1e-12).any():
+            raise ValueError(f"Nonmonotone budget frontier at {SERVICES[scale]} services.")
+        ax.plot(g.beta, 100*g.risk, marker=marker, color=color, ms=2.4, lw=.9)
+        ax.set(xlim=(.79, 1.21), ylim=(0, 103), xticks=[.8, .9, 1., 1.1, 1.2])
+        ax.set_title(f"({letter}) {SERVICES[scale]} services", fontsize=8.5, pad=5)
+        ax.set_xlabel(r"Budget multiplier $\beta$", fontsize=8, labelpad=3)
+        ax.tick_params(labelsize=7, length=2.5, pad=2)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.grid(axis="y", alpha=.15)
+        ax.axhline(5, color="#555555", ls="--", lw=.7)
+        ax.text(.8, 9, "5% risk\ntarget", color="#555555", fontsize=7, linespacing=1.05, va="bottom")
+        ax.add_patch(Rectangle((1, 0), .2, 5, fill=False, ec="#888888", lw=.6, zorder=1.9))
+        # Center the inset over the highlighted budget interval in axes coordinates.
+        center = (1.1 - ax.get_xlim()[0]) / np.ptp(ax.get_xlim())
+        inset = ax.inset_axes([center - .26, .53, .52, .34])
+        ax.annotate("", xy=(.5, 0), xycoords=inset.transAxes,
+                    xytext=(1.1, 5), textcoords="data", zorder=1.9,
+                    arrowprops=dict(arrowstyle="->", color="#888888", lw=.65, shrinkA=0, shrinkB=13,
+                                    mutation_scale=8))
+        low = g[g.beta.ge(1)]
+        inset.plot(low.beta, 100*low.risk, marker=marker, color=color, ms=2.1, lw=.85)
+        inset.set(xlim=(1, 1.2), ylim=(0, 5), xticks=[1, 1.1, 1.2], yticks=range(1, 6))
+        inset.set_title("Low-risk detail", fontsize=6.8, pad=3)
+        inset.tick_params(labelsize=6.8, length=2, pad=1.5)
+        inset.grid(alpha=.15)
+        inset.spines[:].set(color="#888888", linewidth=.55)
+    axes[0].set_ylabel("Optimal qualification risk (%)", fontsize=8, labelpad=3)
+    save_figure(fig, folder, "budget_frontier")
+
+
 def network_results(output, folder):
-    settings = ("D3","D5","D7","colocation")
     original = pd.read_csv(ROOT/"data/instances/scale_0_ins_0/ServiceLocation.csv").location_id.to_numpy()
     costs, edges = [], []
-    fig, axes = plt.subplots(2,2,figsize=(8.2,7))
-    for setting,ax in zip(settings,axes.ravel(),strict=True):
+    for setting in NETWORK_TITLES:
         d = read(output/"planning/network/network"/(setting+".json"))
         s = d["summary"]
         costs.append(dict(setting=setting,facility=s["fixed_facility_cost"],internal=s["internal_provisioning_cost"],
@@ -165,29 +278,85 @@ def network_results(output, folder):
             i,j,amount = flow["i"],flow["s"],flow["value"]
             edges.append(dict(setting=setting,facility=i,service=j,configuration=d["worst_scenario"][str(j)],
                 quantity=amount,facility_x=i%20,facility_y=i//20,service_x=loc[j]%20,service_y=loc[j]//20))
-        title = "Co-located, D = 5" if setting == "colocation" else f"D = {setting[1:]}"
-        draw_network(ax,pd.DataFrame(edges).query("setting == @setting"),title)
     frame = pd.DataFrame(edges)
     frame.to_csv(folder/"allocation_edges.csv",index=False)
     pd.DataFrame(costs).to_csv(folder/"network_costs.csv",index=False)
-    save_figure(fig,folder,"network_settings")
-    fig,ax = plt.subplots(figsize=(5.2,4.5))
-    draw_network(ax,frame[frame.setting.eq("D5")],"Baseline facilities and allocations")
-    save_figure(fig,folder,"shared_allocation")
+    plot_networks(frame, folder)
 
 
-def draw_network(ax, flows, title):
+def plot_networks(frame, folder):
+    """Write Supplement Figures 2 and 3 from the same four retained allocations.
+
+    Args:
+        frame: DataFrame with setting, facility, service, quantity (VMs),
+            facility_x, facility_y, service_x and service_y for each positive flow.
+        folder: Output directory for shared_allocation.pdf and network_settings.pdf.
+
+    Raises:
+        ValueError: Settings, connections, service coverage, facility counts
+            or total VM allocations are inconsistent with the reported designs.
+    """
+    if (set(frame.setting) != set(NETWORK_TITLES)
+            or frame.duplicated(["setting", "facility", "service"]).any()
+            or not frame.quantity.gt(0).all()):
+        raise ValueError("Invalid allocation settings or edges.")
+    for setting, flows in frame.groupby("setting"):
+        if (flows.facility.nunique() != 5 or set(flows.service) != set(range(6))
+                or flows.quantity.sum() != 225):
+            raise ValueError(f"Incomplete network allocation for {setting}.")
+    fig, axes = plt.subplots(2, 2, figsize=(8, 7.4), layout="constrained")
+    for ax, (setting, title) in zip(axes.flat, NETWORK_TITLES.items(), strict=True):
+        draw_network(ax, frame[frame.setting.eq(setting)], title)
+    network_legend(fig)
+    save_figure(fig, folder, "network_settings", pad=.08)
+    # The shared allocation is the baseline D5 panel with facility labels added.
+    fig, ax = plt.subplots(figsize=(5, 5.2), layout="constrained")
+    draw_network(ax, frame[frame.setting.eq("D5")], "Shared recovered allocation", label_facilities=True)
+    network_legend(fig)
+    save_figure(fig, folder, "shared_allocation", pad=.08)
+
+
+def network_legend(fig):
+    """Add a common legend for facilities and service locations.
+
+    Args:
+        fig: Matplotlib figure containing one or more allocation panels.
+    """
+    handles = [Line2D([], [], marker=marker, color=color, markersize=size, ls="", label=label)
+               for marker, color, size, label in [("s", BLUE, 6, "Open facility"),
+                                                 ("*", GOLD, 10, "Service location")]]
+    fig.legend(handles=handles, loc="outside upper center", ncol=2, frameon=False)
+
+
+def draw_network(ax, flows, title, label_facilities=False):
+    """Draw one retained allocation on the 20 by 20 location grid.
+
+    Args:
+        ax: Matplotlib axes for the allocation.
+        flows: DataFrame for one setting with facility, service, quantity (VMs),
+            facility_x, facility_y, service_x and service_y. IDs start at zero.
+        title: Panel title.
+        label_facilities: Show facility IDs in addition to the service labels.
+    """
+    x, y = np.meshgrid(range(20), range(20))
+    ax.scatter(x, y, s=5, color="#d1d1d1", zorder=1)
     for r in flows.itertuples(index=False):
         ax.plot([r.facility_x,r.service_x],[r.facility_y,r.service_y],
-                color="#46748e",linewidth=.5+r.quantity/11,zorder=1,alpha=.65)
-    for kind,marker,color in [("facility","s","#b35b24"),("service","o","#1c4e72")]:
-        nodes = flows[[kind,kind+"_x",kind+"_y"]].drop_duplicates()
-        for (x,y), group in nodes.groupby([kind+"_x",kind+"_y"]):
-            label = "/".join(f"{kind[0].upper()}{i+1}" for i in sorted(group[kind]))
-            ax.scatter(x,y,s=30,c=color,marker=marker,zorder=2)
-            ax.annotate(label,(x,y),xytext=(-3 if x >= 18 else 3,3),textcoords="offset points",
-                        ha="right" if x >= 18 else "left",fontsize=7)
-    ax.set(title=title,xlabel="Grid x",ylabel="Grid y",xlim=(-1,20),ylim=(-1,20),aspect="equal")
+                color=BLUE, linewidth=.5+r.quantity/40, zorder=1, alpha=.58)
+    for facility, x, y in flows[["facility", "facility_x", "facility_y"]].drop_duplicates().itertuples(index=False):
+        ax.scatter(x, y, s=49, marker="s", color=BLUE, edgecolors="white", linewidth=.5, zorder=3)
+        if label_facilities:
+            ax.annotate(f"F{facility+1}", (x, y), xytext=(4, -12), textcoords="offset points",
+                        color=BLUE, fontsize=9)
+    # Group co-located services under one marker and display one-based IDs.
+    for (x, y), group in flows.groupby(["service_x", "service_y"]):
+        label = "S" + ",".join(str(i+1) for i in sorted(group.service.unique()))
+        ax.scatter(x, y, s=120, marker="*", color=GOLD, edgecolors="white", linewidth=.3, zorder=4)
+        ax.annotate(label, (x, y), xytext=(4, 5), textcoords="offset points", fontsize=9)
+    ax.set_title(title, fontsize=11)
+    ax.set(xlabel="Grid coordinate", ylabel="Grid coordinate", xlim=(-1, 21), ylim=(-1, 21),
+           aspect="equal", xticks=range(0, 21, 5), yticks=range(0, 21, 5))
+    ax.spines[["top", "right"]].set_visible(False)
 
 
 def source_policy(output, folder, direct, physics):
@@ -265,14 +434,42 @@ STAGES = {"panels":portfolio_results, "budget":budget_results, "network":network
           "direct":direct_results, "sharing":sharing_results}
 
 
+def archived_figures(folder):
+    """Regenerate four plots and the nested sample table from archived records.
+
+    Args:
+        folder: Existing output directory for the PDFs and nested_sample_size.csv.
+
+    Raises:
+        AssertionError: The portfolio summaries differ from the archived table.
+        ValueError: An allocation, budget grid or nested evaluation fails validation.
+    """
+    reference = ROOT / "reference"
+    figures = reference / "figures"
+    # The archived summary omits max_failed, so recover it from the individual designs.
+    nested = nested_results(pd.read_csv(reference / "portfolio_checks.csv.gz"))
+    archived = pd.read_csv(figures / "nested_sample_size.csv")
+    keys = ["n", "method"]
+    pd.testing.assert_frame_equal(nested[archived.columns].set_index(keys).sort_index(),
+                                  archived.set_index(keys).sort_index(), rtol=1e-12, atol=1e-12)
+    nested.to_csv(folder / "nested_sample_size.csv", index=False)
+    plot_nested(nested, folder)
+    plot_frontier(pd.read_csv(figures / "budget_frontier.csv"), folder)
+    plot_networks(pd.read_csv(figures / "allocation_edges.csv"), folder)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("part",choices=["all",*STAGES],default="all",nargs="?")
+    parser.add_argument("part",choices=["all","figures",*STAGES],default="all",nargs="?",
+                        help="Use figures to plot only the archived comparisons.")
     parser.add_argument("--output",type=Path,default=ROOT/"outputs")
     args = parser.parse_args()
     output = args.output.resolve()
     folder = output/"paper"
     folder.mkdir(parents=True,exist_ok=True)
+    if args.part == "figures":
+        archived_figures(folder)
+        return
     for part, build in STAGES.items():
         if args.part in (part,"all"):
             build(output,folder)

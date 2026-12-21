@@ -39,7 +39,7 @@ def parameters(n, epsilon):
     """Compute the integer tail size and one-sided binomial calibration cutoff.
 
     Args:
-        n: Number of training observations for one physical setting.
+        n: Number of training observations for one catalog row.
         epsilon: Prescribed probability of violating the service agreement.
 
     Returns:
@@ -283,7 +283,7 @@ def verify(output):
         output: A directory for the reproduced tables and JSON check summary.
 
     Returns:
-        Counts of checked policy cells, cases, physical settings and budget rows.
+        Counts of checked policy cells, cases, catalog rows and budget rows.
     """
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
