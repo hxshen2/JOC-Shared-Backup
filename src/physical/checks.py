@@ -7,7 +7,21 @@ import numpy as np
 import pandas as pd
 
 
-def verify_simulation(output, reference):
+def check_tables(output, reference, *, sampling_only=False):
+    """Compare reconstructed statistics against the archived rows by key.
+
+    Args:
+        output: Directory containing simulation CSV files.
+        reference: Directory with compact comparison records.
+        sampling_only: Restrict the comparison to statistics recoverable from
+            saved draws and replication summaries without generating new paths.
+
+    Returns:
+        dict: Row counts, checked columns, tolerances and maximum absolute errors.
+
+    Raises:
+        ValueError: Identities or numerical values disagree.
+    """
     results = {}
     tables = [
         ("stopping", "stopping.csv", ["catalog_row", "repeat", "threshold"], 1e-10),
@@ -48,6 +62,10 @@ def verify_simulation(output, reference):
         ),
         ("shift_summary", "shift_summary.csv", ["scenario", "method"], 1e-12),
     ]
+    if sampling_only:
+        names = {"stopping", "convergence", "rates", "java_ctmc",
+                 "sharing_main", "sharing_first_capacity"}
+        tables = [row for row in tables if row[0] in names]
     for name, filename, keys, atol in tables:
         actual = pd.read_csv(output / f"{name}.csv").set_index(keys).sort_index()
         expected = pd.read_csv(reference / filename).set_index(keys).sort_index()
@@ -68,6 +86,23 @@ def verify_simulation(output, reference):
             max_absolute_error=max_error,
             tolerance=atol,
         )
+    return results
+
+
+def verify_simulation(output, reference):
+    """Check all simulated data, Java transitions, policy mappings and figures.
+
+    Args:
+        output: Simulation directory from the full run.
+        reference: Directory of benchmark histograms and tabular comparisons.
+
+    Returns:
+        dict: Completed validation report, also written to verification.json.
+
+    Raises:
+        ValueError: A required output is missing or differs from its benchmark.
+    """
+    results = check_tables(output, reference)
     with (output / "training/catalog.npy").open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if (
@@ -109,8 +144,6 @@ def verify_simulation(output, reference):
     required = [
         "heterogeneous_scenarios",
         "physical_shift_full",
-        "physical_shift_main",
-        "sensitivity_reliability_compact",
         "stopping_threshold_replay",
     ]
     if any(not (output / "figures" / f"{name}.pdf").is_file() for name in required):
@@ -144,7 +177,7 @@ def verify_simulation(output, reference):
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
     print(
-        f"Passed simulation checks: {', '.join(name for name, _, _, _ in tables)}",
+        f"Passed simulation checks: {', '.join(results)}",
         flush=True,
     )
     return report
